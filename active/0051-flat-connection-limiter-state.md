@@ -3,21 +3,22 @@
 ## Changelog
 
 * 2026-12-06: @zmstone Initial draft
+* 2026-12-07: @zmstone Clarify channel and session quotas and revise the limiter interfaces
 
 ## Abstract
 
-Each MQTT connection can have rate limits for publish (`messages`, `bytes`),
-subscribe (`subscribes`) and delivery (`delivery_messages`, `delivery_bytes`).
+Each MQTT connection keeps two quotas. The channel quota covers incoming
+publishes (`messages`, `bytes`) and subscriptions (`subscribes`). The session
+quota covers outgoing deliveries (`delivery_messages`, `delivery_bytes`).
 Today the connection process keeps the state of these limits in a tree of maps
 and lists on its own heap: a container, composite clients, limiter ids and
 per-client bucket maps. With limits on, this tree is 94 to 247 words per
 connection.
 
 This EIP replaces the tree with fixed limiter names and a fixed check order.
-The connection keeps only a small term: an atom, a reference, or a 3-tuple.
-The per-client token buckets move into one `atomics` array per connection
-level, off the process heap. The array exists only when a finite per-client
-limit is configured.
+Each quota keeps a small term on the connection heap and allocates its own
+off-heap `atomics` array on first use of a finite per-client limit. A
+connection can therefore have zero, one or two such arrays.
 
 A prototype on `dev-63` saves 150 to 1170 bytes per connection with limits
 configured, and makes the publish, subscribe and delivery checks faster. It
@@ -113,6 +114,25 @@ these counts are higher than the real heap use. The hibernated heap size in
 
 ## Design
 
+### Limiter interfaces
+
+The `emqx_limiter` behaviour keeps the group callbacks `create_group/2`,
+`update_group/2` and `delete_group/1`. They manage state for the whole group,
+including shared buckets where needed. Remove the `connect` callback and the
+generic client API. Each implementation takes the arguments its buckets need.
+
+* A shared bucket already exists when its group has been created. Call
+  `emqx_limiter_shared:consume(LimiterId, Amount)` or
+  `emqx_limiter_shared:put_back(LimiterId, Amount)` directly. The id
+  identifies the bucket for every caller. There is no per-client setup.
+* An exclusive bucket belongs to one connection. `emqx_limiter_conn` owns the
+  array and selects the offset for each name. The proposed
+  `emqx_limiter_exclusive_atomic` module initializes the bucket at that offset
+  and implements refill, burst, consume and put-back. For example, after
+  `initialize(LimiterId, Ref, Offset)`, the connection can call
+  `consume(LimiterId, Ref, Offset, Amount)` on that module. Later consumes
+  reuse the same slots.
+
 ### Fixed names and a fixed check order
 
 A new module, `emqx_limiter_conn`, owns the limits of one connection. For each
@@ -144,7 +164,7 @@ which buckets gave tokens, so no list of clients is needed.
 |---|---|---|
 | `undefined`, `{lazy, ListenerId}` | 0, 3 | No finite limit yet. Unchanged from today. |
 | `active` | 0 | A finite limit applies. No per-client bucket has been used. |
-| an `atomics` reference | 3 | The per-client buckets of this level. |
+| an `atomics` reference | 3 | The per-client buckets of this quota. |
 | `{mt, Flags, Ref \| undefined}` | 4 + 3 | A multi-tenant client. |
 
 For a multi-tenant client, `Flags` records whether the namespace had a tenant
@@ -157,12 +177,12 @@ current `not_found_mode` behavior.
 
 ### Per-client buckets in `atomics`
 
-The per-client buckets of one level live in one `atomics` array that the
-connection process owns. The array is created on the first consume from a
-**finite** per-client limit. A connection with only zone limits never creates
-one.
+The connection process owns both quota arrays. It allocates the channel array
+on the first consume from a finite per-client publish or subscribe limit.
+It allocates the session array on the first consume from a finite per-client
+delivery limit. A connection with only shared limits allocates neither.
 
-| Level | Names, in slot order | Slots | Memory (bytes, as reported by `atomics:info/1`) |
+| Quota | Names, in slot order | Slots per array | Memory per array (bytes, `atomics:info/1`) |
 |---|---|---|---|
 | channel | `messages` (1–4), `bytes` (5–8), `subscribes` (9–12) | 12 | 136 |
 | session | `delivery_messages` (1–4), `delivery_bytes` (5–8) | 8 | 104 |
@@ -203,9 +223,6 @@ The same connection as in the example above now holds:
 ### What does not change
 
 * Configuration, limit semantics, refill, burst and put-back.
-* The `emqx_limiter_client` behaviour, `emqx_limiter_shared`,
-  `emqx_limiter_exclusive` and `emqx_limiter_composite`. The listener accept
-  limiters, the retainer and other users of these modules are not touched.
 * The `persistent_term` keys and the number of `persistent_term` writes per
   configuration update. No new key is added.
 * Session takeover. The session quota is not exported today: the new session
@@ -214,16 +231,23 @@ The same connection as in the example above now holds:
 
 ### Code changes
 
-* New module `emqx_limiter_conn`.
 * `emqx_channel` and `emqx_session_mem` call `emqx_limiter_conn` and pass the
   client info.
 * `emqx_mt_limiter` returns `emqx_limiter_conn:new_mt/2` from the hooks,
   instead of a container with lazy specs.
 * `emqx_limiter:create_channel_client_container/2` and
   `create_session_client_container/1` are removed.
-* `emqx_limiter_client_container` is removed with its test suite. Only type
-  specs in two gateway modules refer to it, and their limiter is always
-  `undefined`.
+* The retainer, the Prometheus API and Kinesis health checks consume directly
+  from their shared limiter ids. Listener acceptors check the shared zone
+  bucket first and the shared listener bucket second. If the second refuses,
+  they return the tokens taken from the first.
+* Once callers and type specs are migrated, remove
+  `emqx_limiter_client_container`, `emqx_limiter_composite` and
+  `emqx_limiter_client`, including its consume and put-back behaviour.
+* Compare the map-based `emqx_limiter_exclusive` with
+  `emqx_limiter_exclusive_atomic` under the same workload. Retire the map
+  implementation if the atomic implementation performs better and no caller
+  still needs it. The measurements below compare complete connection paths.
 
 ## Measurements
 
@@ -304,6 +328,10 @@ None.
 
 ## Backwards Compatibility
 
+* Plugins that call the generic `emqx_limiter:connect` or
+  `emqx_limiter_client` APIs must migrate to the corresponding bucket
+  implementation. A custom limiter can keep its group callbacks and expose
+  its own client interface.
 * The accumulator of the `channel.limiter_adjustment` and
   `session.limiter_adjustment` hooks changes from a limiter container to an
   `emqx_limiter_conn` term. In this repository only `emqx_mt` implements these
@@ -326,22 +354,31 @@ None. Users see no change in configuration or behavior.
 
 ## Testing Suggestions
 
-* A new suite for `emqx_limiter_conn`: the ported `emqx_limiter_exclusive`
-  cases (refill, independence of names, burst, a long burst interval, an
-  option change), put-back across needs and kinds, no array without a finite
-  per-client limit, fail open, the multi-tenant group choice, multi-tenant
-  fail closed, and the session array size.
-* The existing suites must pass unchanged in behavior: the limiter suites,
-  `emqx_channel_SUITE`, `emqx_session_mem_SUITE`,
-  `emqx_ws_connection_SUITE`, `emqx_mt_SUITE` and `emqx_mt_api_SUITE`.
+* Run the exclusive bucket cases against `emqx_limiter_exclusive_atomic`.
+  Cover refill, burst, a long burst interval, put-back, option changes and
+  independence of buckets at different offsets in the same array.
+* Exercise the channel and session quotas independently. Check lazy
+  allocation, array size and rollback across names and groups. Verify that a
+  client uses its namespace bucket when configured and its listener bucket
+  otherwise. Check that a missing namespace limiter recorded at connect time
+  denies the consume and that a missing zone or listener limiter allows it.
+* Exercise the migrated shared callers. In particular, refuse a listener
+  accept after the zone check succeeds and verify the zone tokens are
+  restored.
+* Run the limiter suites, `emqx_channel_SUITE`, `emqx_session_mem_SUITE`,
+  `emqx_ws_connection_SUITE`, `emqx_mt_SUITE` and `emqx_mt_api_SUITE`
+  against the final implementation.
 * Repeat the memory and CPU measurements above on the final code.
-
-The prototype passes all of these suites and `make static_checks`.
 
 ## Prototype
 
 Branch `261202-limiter-flat-state-r63` in `zmstone/emqx`, based on `dev-63`:
 https://github.com/emqx/emqx/compare/dev-63...zmstone:emqx:261202-limiter-flat-state-r63
+
+The prototype keeps the exclusive bucket operations inside `emqx_limiter_conn`
+and retains the generic client API for other callers. Its limiter, channel,
+in-memory session, WebSocket and multi-tenant suites passed, as did
+`make static_checks`. The proposed interface changes still need validation.
 
 The measurements above were taken on `1c2f56d3a1`, before a rebase onto a
 newer `dev-63`. The rebase did not change the limiter code.
