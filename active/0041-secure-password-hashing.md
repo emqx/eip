@@ -3,6 +3,8 @@
 ## Changelog
 
 * 2026-07-15: @savonarola Initial draft
+* 2026-12-30: @zmstone Added self-describing password hashes for import and, as a second step, for
+  external databases (emqx/emqx#20562)
 
 ## Abstract
 
@@ -133,6 +135,110 @@ and stores these settings in the `algo` entry. For pre-hashed imports, EMQX does
 provided password hash or salt. It assumes they match the current authenticator settings, as it
 does now, and stores these settings in the `algo` entry.
 
+### Self-Describing Password Hashes
+
+A pre-hashed import assumes that every hash in the file matches the authenticator settings. Users
+from another system often do not share one algorithm: old hashes are kept when that system changes
+its default. A binary salt cannot be imported at all, because CSV and JSON carry the `salt` field
+as text.
+
+To solve this, `password_hash` may describe itself: algorithm, parameters, salt and hash in one
+string. The syntax is the [PHC string format](https://c2sp.org/phc-strings).
+
+```
+$<id>$<param>=<value>$<salt>$<hash>
+```
+
+`<salt>` and `<hash>` are Base64 without padding, and they encode raw bytes.
+
+| Algorithm | String | Parameter |
+|---|---|---|
+| `pbkdf2` | `$pbkdf2-<mac>$i=<n>$<salt>$<hash>` | `<mac>` is `sha224`, `sha256`, `sha384` or `sha512`; `i` is the iteration count |
+| `sha256`, `sha512` | `$sha256$pos=<p>$<salt>$<hash>` | `pos` is `prefix` or `suffix` |
+| `bcrypt` | `$2a$`, `$2b$` or `$2y$`, unchanged | The bcrypt string already has the cost and the salt |
+
+The PHC specification itself defines only the Argon2 identifiers. `pbkdf2-<mac>` with `i` follows
+existing PHC implementations. `sha256` and `sha512` with `pos` are defined by this proposal.
+
+* `dk_length` is the length of the decoded hash. There is no parameter for it.
+* Each string has one parameter, so it contains no comma. The CSV reader splits on every comma and
+  does not support quoting.
+* `md5`, `sha` and `plain` have no string form. An unsalted hash has none either, because PHC does
+  not allow a hash without a salt. These are imported with the authenticator settings, as before.
+* The `crypt(3)` identifiers `$1$`, `$5$` and `$6$` are not accepted. Other products use the same
+  identifiers for different algorithms. A tool outside EMQX converts product-specific formats.
+* `argon2id` can be added later, when `crypto:kdf/4` is available in the OTP version that EMQX uses.
+  Its strings contain commas, so they need JSON or a CSV reader with quoting.
+
+#### Import
+
+In a `type=hash` import (CSV, JSON or bootstrap file), a `password_hash` that starts with `$` is
+self-describing. There are two exceptions, so that existing import files keep their meaning:
+
+* When the authenticator algorithm is `plain`, the value is the password itself and is never parsed.
+* When the authenticator algorithm is `bcrypt`, a bcrypt string is imported as before. The checks
+  below do not apply to it.
+
+All other supported hashes are hexadecimal and never start with `$`.
+
+The import converts the string to the fields that a user record has today:
+
+* the algorithm and its parameters go to `extra.algo`;
+* the decoded salt goes to `salt`;
+* the hash goes to `password_hash` in lowercase hexadecimal. A bcrypt string is stored unchanged.
+
+The storage schema and the password check do not change.
+
+The import rejects a string when:
+
+* the identifier or the syntax is not known;
+* the `salt` field is also set;
+* the current security profile does not accept the algorithm in `password_hash_algorithm`;
+* a value is outside the limits below;
+* a node in the cluster does not support `extra.algo` yet. Such a node would check the hash with the
+  authenticator settings.
+
+| Value | Limit |
+|---|---|
+| PBKDF2 iterations (count) | 1 to 2,000,000 |
+| bcrypt cost (log2 of rounds) | 4 to 12 |
+| Decoded salt (bytes) | 4 to 64 |
+| Decoded PBKDF2 hash (bytes) | 10 to the output length of the MAC function |
+| Decoded SHA hash (bytes) | exactly the output length of the hash function |
+
+Without a limit, one imported user with a very high cost makes every login attempt for that user
+expensive, also attempts with a wrong password. The limits leave room for the defaults of other
+systems. For example, Django 6.0 uses 1,200,000 PBKDF2 iterations or bcrypt cost 12.
+
+One check on one core of a developer workstation took:
+
+| Algorithm | Time per check (ms) |
+|---|---|
+| PBKDF2-HMAC-SHA256, 600,000 iterations | 50 |
+| PBKDF2-HMAC-SHA256, 2,000,000 iterations | 167 |
+| PBKDF2-HMAC-SHA512, 2,000,000 iterations | 434 |
+| bcrypt, cost 10 | 41 |
+| bcrypt, cost 12 | 163 |
+
+The limits apply only to self-describing strings. They do not apply to `password_hash_algorithm`,
+because a new limit there would make existing configurations invalid after an upgrade.
+
+New passwords (REST API, Dashboard, plaintext import) are still hashed with the authenticator
+settings. The REST API for a single user does not accept a hash. A JSON import with one user does
+the same.
+
+#### External Databases
+
+This is a second step, after import. MySQL, PostgreSQL, Redis and MongoDB authenticators get an
+opt-in setting, described in [Config Changes](#config-changes). When it is enabled, a
+`password_hash` value that starts with `$` is checked with its own parameters. All other values use
+`password_hash_algorithm`, as before.
+
+* It is opt-in because a value in an existing database can already start with `$`.
+* The limits above are checked at every login, because the rows do not pass through an import. EMQX
+  refuses the login and logs the reason when a string is invalid or outside the limits.
+* LDAP does not change. It already reads the algorithm from the stored value.
+
 ## Config Changes
 
 We introduce a new setting for built-in authn: `autogenerate_password => boolean()`. The value corresponds to
@@ -180,6 +286,13 @@ length is the output length of the selected MAC function.
 So,
 * in legacy profile, things remain unchanged.
 * in the hardened profile, the default is `sha256` with `autogenerate_password = true`. When a user switches to `autogenerate_password = false`, safe `pbkdf2` is selected by default.
+
+### Self-Describing Hashes in External Databases
+
+We introduce a new setting for the MySQL, PostgreSQL, Redis and MongoDB password authenticators:
+`self_describing_password_hash => boolean()`. The default is `false` in both profiles.
+
+The built-in database has no such setting. Import always accepts the strings.
 
 ## API and Dashboard Changes
 
@@ -272,6 +385,8 @@ Update the built-in database authentication documentation with:
   is lost;
 * the 32-byte random password format, Base62 encoding, and `sha256` storage format;
 * exact PBKDF2 defaults and their expected impact on authentication and reconnect performance;
+* the self-describing `password_hash` strings, their limits, and an example that converts the
+  password file of another broker;
 
 ## Testing Suggestions
 
@@ -292,7 +407,13 @@ Add automated coverage for:
 * repeated rotation after a lost response returning another valid new password;
 * metadata-only user updates not rotating the password;
 * get and list responses and stored user records not containing the plaintext password;
-* exact PBKDF2 defaults for every supported MAC function.
+* exact PBKDF2 defaults for every supported MAC function;
+* one import file that mixes all self-describing algorithms, through CSV, JSON and the bootstrap file;
+* binary salts, including bytes that CSV cannot carry (`,`, CR, LF, leading and trailing spaces);
+* rejection of each invalid or out-of-limit string, with an error that names the user and the reason;
+* a `plain` authenticator importing a password that starts with `$`;
+* existing hexadecimal and bcrypt import files giving the same result as before;
+* rejection of self-describing strings while a node in the cluster does not support `extra.algo`.
 
 Add performance tests for simultaneous valid-client reconnects with PBKDF2 defaults and
 document the achieved authentication rate on the test hardware.
@@ -302,3 +423,10 @@ document the achieved authentication rate on the test hardware.
 * Accept `plain`, `md5`, `md4`, and `sha` at config time in `hardened` mode but log warnings.
   This would allow misconfiguration to go undetected.
 * Just set OWASP-recommended `pbkdf2` settings by default in hardened mode. This may silently degrade performance significantly.
+* Store the self-describing string in the built-in database instead of `extra.algo`. During a rolling
+  upgrade, older nodes would compare the whole string with a computed hash and refuse the login. The
+  default for autogenerated passwords, `sha256` without a salt, also has no PHC form.
+* Return the algorithm in separate columns of the external database query. This needs new columns in
+  the user's database, while many systems already store a self-describing string in one column.
+* Accept the password formats of other products directly. The same identifier can mean different
+  algorithms, and EMQX would have to maintain every format.
